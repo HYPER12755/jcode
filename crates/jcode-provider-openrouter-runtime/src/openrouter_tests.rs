@@ -432,17 +432,21 @@ fn parse_captured_request_body(request: &str) -> serde_json::Value {
         .unwrap_or_else(|err| panic!("captured request body should be JSON ({err}): {body}"))
 }
 
-/// Regression for issue #321: when an assistant turn is interrupted mid-thinking
-/// on a direct OpenAI-compatible provider that does not support reasoning replay
-/// (e.g. DeepSeek), the persisted assistant message contains only a `Reasoning`
-/// block. The request builder must not emit an assistant message that has
-/// neither `content` nor `tool_calls`, otherwise the provider rejects the whole
-/// request with 400 "Invalid assistant message: content or tool_calls must be
-/// set" and the session can never recover.
+/// Regression for issue #321/#322: on a direct OpenAI-compatible provider, when
+/// an assistant turn is interrupted mid-thinking the persisted message contains
+/// only a `Reasoning` block. With universal reasoning passthrough, the request
+/// builder now keeps the turn with `reasoning_content` + empty `content` (not
+/// dropped), matching the OpenRouter-with-features behavior. This is required
+/// by endpoints like OpenCode Zen that mandate reasoning_content echo-back.
 #[test]
-fn interrupted_reasoning_only_assistant_message_is_not_sent_empty() {
+fn interrupted_reasoning_only_assistant_message_keeps_reasoning_on_direct_profile() {
     let _lock = ENV_LOCK.lock();
     let (api_base, request_rx) = spawn_single_response_chat_server();
+    // Direct OpenAI-compatible profile (no OpenRouter provider features).
+    // With universal reasoning passthrough, reasoning-only assistant turns are
+    // now kept with `reasoning_content` + empty `content`, matching the
+    // OpenRouter-with-features behavior. This is required by endpoints like
+    // OpenCode Zen that mandate reasoning_content echo-back.
     let provider = OpenRouterProvider {
         api_base,
         profile_id: Some("deepseek".to_string()),
@@ -507,24 +511,19 @@ fn interrupted_reasoning_only_assistant_message_is_not_sent_empty() {
         .and_then(|m| m.as_array())
         .expect("request should contain messages array");
 
-    for msg in api_messages {
-        if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
-            continue;
-        }
-        let has_content = msg
-            .get("content")
-            .map(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true))
-            .unwrap_or(false);
-        let has_tool_calls = msg
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .map(|calls| !calls.is_empty())
-            .unwrap_or(false);
-        assert!(
-            has_content || has_tool_calls,
-            "assistant message must carry content or tool_calls (issue #321); got: {msg}"
-        );
-    }
+    let assistant = api_messages
+        .iter()
+        .find(|msg| msg.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+        .expect("request should retain the interrupted assistant turn");
+
+    assert!(
+        assistant.get("reasoning_content").is_some(),
+        "reasoning passthrough should keep reasoning_content on direct compat profiles; got: {assistant}"
+    );
+    assert!(
+        assistant.get("content").is_some(),
+        "interrupted reasoning-only assistant turn must still carry content (issue #321); got: {assistant}"
+    );
 }
 
 /// Companion to issue #321: when the provider *does* support reasoning replay
@@ -710,6 +709,99 @@ fn kimi_for_coding_tool_call_message_includes_reasoning_content() {
     assert!(
         reasoning.is_some_and(|value| value.as_str().is_some_and(|s| !s.is_empty())),
         "Kimi coding endpoint requires reasoning_content on assistant tool-call messages (issue #322); got: {assistant}"
+    );
+}
+
+#[test]
+fn deepseek_family_direct_profile_tool_call_message_includes_reasoning_content() {
+    let _lock = ENV_LOCK.lock();
+    let _thinking = EnvVarGuard::remove("JCODE_OPENROUTER_THINKING");
+    let (api_base, request_rx) = spawn_single_response_chat_server();
+    let provider = OpenRouterProvider {
+        api_base,
+        // A direct OpenAI-compatible profile (no OpenRouter provider routing
+        // features) serving a DeepSeek-family reasoning model, e.g. OpenCode
+        // Zen on `deepseek-v4-flash`.
+        profile_id: Some("opencode".to_string()),
+        supports_provider_features: false,
+        supports_model_catalog: false,
+        model: Arc::new(RwLock::new("deepseek-v4-flash".to_string())),
+        ..make_custom_compatible_provider()
+    };
+
+    let messages = vec![
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "list the files".to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        // Assistant turn that emitted a tool call and whose side channel
+        // `reasoning_content` is set (mirrors what the provider requires to be
+        // echoed back once thinking mode is on).
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "call_1".to_string(),
+                name: "bash".to_string(),
+                input: serde_json::json!({"command": "ls"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".to_string(),
+                content: "a.txt\nb.txt".to_string(),
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        },
+    ];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let mut stream = provider
+            .complete(&messages, &[], "", None)
+            .await
+            .expect("fake chat request should start");
+        while let Some(event) = stream.next().await {
+            if event.is_err() {
+                break;
+            }
+        }
+    });
+
+    let request = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("capture fake provider request");
+    let body = parse_captured_request_body(&request);
+    let api_messages = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .expect("request should contain messages array");
+
+    let assistant = api_messages
+        .iter()
+        .find(|msg| {
+            msg.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                && msg.get("tool_calls").is_some()
+        })
+        .expect("request should retain the assistant tool-call turn");
+
+    let reasoning = assistant.get("reasoning_content");
+    assert!(
+        reasoning.is_some_and(|value| value.as_str().is_some_and(|s| !s.is_empty())),
+        "DeepSeek-family reasoning models on direct compat profiles require reasoning_content on assistant tool-call messages (issues #352/#322); got: {assistant}"
     );
 }
 

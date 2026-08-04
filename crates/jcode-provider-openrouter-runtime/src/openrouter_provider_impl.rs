@@ -60,8 +60,18 @@ impl Provider for OpenRouterProvider {
                 None
             }
         });
-        let allow_reasoning = (self.supports_provider_features || kimi_coding_endpoint)
-            && thinking_enabled != Some(false);
+        // OpenAI-compatible gateways that proxy reasoning models (e.g. OpenCode
+        // Zen serving `deepseek-v4-flash`, `gpt-5.3-codex-spark`, or any other
+        // thinking model) require every assistant message to echo the non-standard
+        // `reasoning_content` field back once thinking mode is on, even on direct
+        // profiles that run without OpenRouter provider features. Failing to
+        // attach it makes the endpoint reject the whole request with 400
+        // "The reasoning_content in thinking mode must be passed back to the API".
+        // Mirror opencode's unconditional reasoning passthrough for all direct
+        // compat profiles (issues #352, #322). The `strict_openai_schema` guard
+        // below already excludes endpoints that reject non-standard fields
+        // (e.g. Mistral).
+        let allow_reasoning = thinking_enabled != Some(false);
         let include_reasoning_content = thinking_enabled == Some(true)
             || (allow_reasoning && Self::is_kimi_model(&model))
             || kimi_coding_endpoint;
